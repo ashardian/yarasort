@@ -4,10 +4,11 @@ from __future__ import annotations
 import json
 import logging
 import os
-import shutil
 import time
 from pathlib import Path
 from typing import Dict, List, Optional
+
+from .fsops import rename_noreplace
 
 log = logging.getLogger("yarasort")
 
@@ -27,17 +28,24 @@ class Journal:
         self._fh = None
 
     def _open(self) -> None:
-        self.directory.mkdir(parents=True, exist_ok=True)
+        # Journals contain original and destination paths, which can expose
+        # private filenames. Keep the journal directory owner-only.
+        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.directory, 0o700)
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        run, n = stamp, 0
-        while (self.directory / f"{run}.jsonl").exists() or (
-            self.directory / f"{run}.jsonl.undone"
-        ).exists():
-            n += 1
-            run = f"{stamp}-{n}"
-        self.run_id = run
-        self.path = self.directory / f"{run}.jsonl"
-        self._fh = self.path.open("a", encoding="utf-8")
+        n = 0
+        while True:
+            run = stamp if n == 0 else f"{stamp}-{n}"
+            path = self.directory / f"{run}.jsonl"
+            try:
+                # O_EXCL avoids two YaraSort instances appending to one run.
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                self.run_id = run
+                self.path = path
+                self._fh = os.fdopen(fd, "w", encoding="utf-8")
+                return
+            except FileExistsError:
+                n += 1
 
     def record(self, src: Path, dst: Path, action: str) -> None:
         if self._fh is None:
@@ -69,6 +77,19 @@ def _read_entries(path: Path) -> List[dict]:
     return entries
 
 
+def _count_entries(path: Path) -> int:
+    """Count journal records with constant memory (history is read frequently)."""
+    count = 0
+    with path.open(encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                # Validate each record as the previous full-list implementation
+                # did, but discard it immediately instead of retaining it.
+                json.loads(line)
+                count += 1
+    return count
+
+
 def list_runs(directory: Optional[Path] = None) -> List[Dict]:
     directory = Path(directory) if directory else state_dir()
     if not directory.is_dir():
@@ -79,8 +100,8 @@ def list_runs(directory: Optional[Path] = None) -> List[Dict]:
             undone = p.name.endswith(".undone")
             run_id = p.name.split(".jsonl")[0]
             try:
-                count = len(_read_entries(p))
-            except (OSError, ValueError):
+                count = _count_entries(p)
+            except (OSError, ValueError, UnicodeError):
                 count = -1
             runs.append({"run_id": run_id, "path": p, "moves": count, "undone": undone})
     return runs
@@ -117,7 +138,9 @@ def undo_run(run: Dict, apply: bool) -> List[tuple]:
             if apply:
                 try:
                     src.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(dst), str(src))
+                    rename_noreplace(dst, src)
+                except FileExistsError:
+                    status = "blocked"
                 except OSError as exc:
                     log.error("could not restore %s: %s", dst, exc)
                     status = "failed"

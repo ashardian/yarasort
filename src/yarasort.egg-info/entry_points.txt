@@ -1,0 +1,3 @@
+[console_scripts]
+yarasort = yarasort.cli:main
+yarasort-gui = yarasort.gui:console_main

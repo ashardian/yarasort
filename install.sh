@@ -40,14 +40,17 @@ if [ "$MODE" = system ]; then
     PREFIX="${PREFIX:-/usr/local}"
     CONFIG_DIR="/etc/yarasort"
     UNIT_DIR="/etc/systemd/user"
+    APP_DIR="$PREFIX/share/applications"
 else
     PREFIX="${PREFIX:-$HOME/.local}"
     CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/yarasort"
     UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 fi
 LIB_DIR="$PREFIX/lib/yarasort"
 VENV="$LIB_DIR/venv"
 BIN="$PREFIX/bin/yarasort"
+GUI_BIN="$PREFIX/bin/yarasort-gui"
 
 command -v "$PY" >/dev/null 2>&1 || die "$PY not found. Install it: sudo apt install python3"
 "$PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' \
@@ -76,6 +79,30 @@ fi
 info "Linking $BIN"
 mkdir -p "$PREFIX/bin"
 ln -sf "$VENV/bin/yarasort" "$BIN"
+# Provide the documented dedicated GUI command as well as `yarasort gui`.
+ln -sf "$VENV/bin/yarasort-gui" "$GUI_BIN"
+
+info "Installing desktop application launcher"
+mkdir -p "$APP_DIR"
+cat > "$APP_DIR/yarasort.desktop" <<DESKTOP
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=YaraSort
+Comment=Organize files by their actual contents
+Exec="$BIN" gui
+TryExec=$BIN
+Icon=system-file-manager
+Terminal=false
+Categories=Utility;FileTools;
+StartupNotify=true
+DESKTOP
+chmod 644 "$APP_DIR/yarasort.desktop"
+
+if ! "$VENV/bin/python" -c 'import tkinter' >/dev/null 2>&1; then
+    echo "Note: Tkinter is not available. Install it to use the desktop app:" >&2
+    echo "  sudo apt install python3-tk" >&2
+fi
 
 if [ ! -e "$CONFIG_DIR/config.toml" ]; then
     info "Writing default config to $CONFIG_DIR/config.toml"
@@ -95,7 +122,11 @@ info "Running self-check"
 cat <<DONE
 
 Installed: $BIN
-Try it:
+Installed: $GUI_BIN
+Try the desktop app:
+    yarasort gui
+
+Or use the command line:
     yarasort scan ~/Downloads             # what is in there?
     yarasort sort ~/Downloads             # preview
     yarasort sort ~/Downloads --apply     # do it (undo with: yarasort undo --apply)

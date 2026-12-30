@@ -17,7 +17,7 @@ from .classify import Classifier, ClassifyError, RuleError, compile_rules, rule_
 from .config import DEFAULT_CONFIG_TOML, Config, ConfigError, find_config, load_config, validate_layout
 from .journal import Journal, list_runs, resolve_run, state_dir, undo_run
 from .planner import (UnsafeTargetError, apply_moves, check_safe_target, iter_candidates,
-                      plan_moves, sha256_file)
+                      find_duplicate_groups, plan_moves)
 from .watcher import run_watch
 
 log = logging.getLogger("yarasort")
@@ -56,11 +56,12 @@ def cmd_scan(args) -> int:
     cfg = prepare(args)
     base = check_safe_target(args.path)
     classifier = make_classifier(cfg, args.rules)
-    files = list(iter_candidates(base, cfg, recursive=args.recursive, min_age=0))
+    # Stream candidates instead of materializing the whole tree. This keeps scan
+    # memory usage low on folders containing tens of thousands of files.
     stats = defaultdict(lambda: [0, 0])
-    listing = defaultdict(list)
+    listing = defaultdict(list) if args.list else None
     errors = 0
-    for f in files:
+    for f in iter_candidates(base, cfg, recursive=args.recursive, min_age=0):
         try:
             folder = classifier.classify(f)
             size = f.stat().st_size
@@ -70,10 +71,11 @@ def cmd_scan(args) -> int:
             continue
         stats[folder][0] += 1
         stats[folder][1] += size
-        listing[folder].append(str(f.relative_to(base)))
+        if listing is not None:
+            listing[folder].append(str(f.relative_to(base)))
 
     if args.json:
-        out = {k: {"files": v[0], "bytes": v[1], **({"paths": listing[k]} if args.list else {})}
+        out = {k: {"files": v[0], "bytes": v[1], **({"paths": listing[k]} if listing is not None else {})}
                for k, v in sorted(stats.items())}
         print(json.dumps(out, indent=2))
         return 0
@@ -81,7 +83,7 @@ def cmd_scan(args) -> int:
     print(f"{'Category':<16}{'Files':>8}{'Size':>12}")
     for folder, (count, size) in sorted(stats.items(), key=lambda kv: -kv[1][0]):
         print(f"{folder:<16}{count:>8}{human(size):>12}")
-        if args.list:
+        if listing is not None:
             for rel in listing[folder]:
                 print(f"    {rel}")
     total_files = sum(v[0] for v in stats.values())
@@ -97,7 +99,8 @@ def cmd_sort(args) -> int:
         cfg.min_age_seconds = args.min_age
     base = check_safe_target(args.path)
     classifier = make_classifier(cfg, args.rules)
-    files = list(iter_candidates(base, cfg, recursive=args.recursive))
+    # Stream discovered paths into the planner; only proposed moves are kept in memory.
+    files = iter_candidates(base, cfg, recursive=args.recursive)
     moves, errors = plan_moves(base, files, classifier, cfg)
 
     counts = defaultdict(int)
@@ -121,7 +124,10 @@ def cmd_sort(args) -> int:
         run_id = journal.run_id
     print(f"Moved {result['moved']} file(s)"
           + (f", skipped {result['skipped']}" if result["skipped"] else "")
+          + (f", changed since preview {result['changed']}" if result.get("changed") else "")
           + (f", failed {result['failed']}" if result["failed"] else "") + ".")
+    for detail in result.get("failure_details", []):
+        print(f"Could not move: {detail}", file=sys.stderr)
     if run_id:
         print(f"Run {run_id} recorded. Undo with:  yarasort undo {run_id} --apply")
     return 1 if result["failed"] else 0
@@ -185,37 +191,24 @@ def cmd_undo(args) -> int:
 def cmd_dupes(args) -> int:
     cfg = prepare(args)
     base = check_safe_target(args.path)
-    by_size = defaultdict(list)
     recursive = True if args.recursive is None else args.recursive  # read-only, so search deep
-    for f in iter_candidates(base, cfg, recursive=recursive, min_age=0, skip_managed=False):
-        try:
-            size = f.stat().st_size
-        except OSError:
-            continue
-        if size >= args.min_size:
-            by_size[size].append(f)
-    groups = []
-    for size, same_size in by_size.items():
-        if len(same_size) < 2:
-            continue
-        by_hash = defaultdict(list)
-        for f in same_size:
-            try:
-                by_hash[sha256_file(f)].append(f)
-            except OSError as exc:
-                log.warning("could not read %s: %s", f, exc)
-        groups.extend((size, sorted(g)) for g in by_hash.values() if len(g) > 1)
+    result = find_duplicate_groups(
+        lambda: iter_candidates(base, cfg, recursive=recursive, min_age=0, skip_managed=False),
+        min_size=args.min_size,
+    )
+    groups = result["groups"]
     if not groups:
-        print("No duplicate files found.")
+        print("No duplicate files found." + (f" {result['errors']} file(s) could not be inspected." if result["errors"] else ""))
         return 0
-    wasted = 0
+    wasted = result["wasted"]
     for size, paths in sorted(groups, key=lambda g: -g[0]):
-        wasted += size * (len(paths) - 1)
         print(f"{human(size)} x {len(paths)}")
         for p in paths:
             print(f"    {p.relative_to(base)}")
     print(f"\n{len(groups)} duplicate set(s); about {human(wasted)} could be reclaimed. "
           "Nothing was changed.")
+    if result["errors"]:
+        print(f"{result['errors']} file(s) could not be inspected.", file=sys.stderr)
     return 0
 
 
@@ -286,6 +279,66 @@ def cmd_doctor(args) -> int:
     return 0 if ok else 1
 
 
+# ---------------------------------------------------------- guided experience
+
+def cmd_gui(args) -> int:
+    """Launch the optional desktop interface."""
+    from .gui import main as gui_main
+    return gui_main(config_path=args.config)
+
+
+def cmd_start(args) -> int:
+    """A small, accessible first-run wizard for users new to the CLI."""
+    print("\nYaraSort — guided file organizer")
+    print("Preview is safe: files are not moved unless you confirm.\n")
+    print("1) Scan a folder (report only)")
+    print("2) Preview sorting")
+    print("3) Sort files now (shows a preview first)")
+    try:
+        choice = input("Choose 1, 2, or 3 [1]: ").strip() or "1"
+    except EOFError:
+        print("\nCancelled.")
+        return 0
+    if choice not in {"1", "2", "3"}:
+        print("Please choose 1, 2, or 3.", file=sys.stderr)
+        return 2
+
+    default_path = str(Path.home() / "Downloads")
+    try:
+        raw_path = input(f"Folder to organize [{default_path}]: ").strip() or default_path
+    except EOFError:
+        print("\nCancelled.")
+        return 0
+    path = Path(raw_path).expanduser()
+    if not path.is_dir():
+        print(f"Folder not found: {path}", file=sys.stderr)
+        return 2
+
+    if choice == "1":
+        return cmd_scan(argparse.Namespace(
+            config=args.config, layout=None, path=path, recursive=None, rules=[],
+            json=False, list=True, quiet=False))
+
+    # Always show the proposed changes before asking whether to apply them.
+    preview_args = argparse.Namespace(
+        config=args.config, layout=None, path=path, recursive=None, rules=[],
+        min_age=None, quiet=False, apply=False)
+    result = cmd_sort(preview_args)
+    if choice == "2" or result != 0:
+        return result
+
+    try:
+        answer = input("\nApply these moves? Type YES to continue: ").strip()
+    except EOFError:
+        print("\nCancelled. No files were moved.")
+        return 0
+    if answer != "YES":
+        print("No files were moved.")
+        return 0
+    preview_args.apply = True
+    return cmd_sort(preview_args)
+
+
 # ------------------------------------------------------------------ parser
 
 def build_parser() -> argparse.ArgumentParser:
@@ -302,10 +355,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = argparse.ArgumentParser(
         prog="yarasort",
-        description="Sort files into folders by what they really are (content, not extension).",
+        description="Sort files into folders by their contents, not their extensions.",
+        epilog="Examples:\n  yarasort gui                   desktop interface\n  yarasort start                 guided menu\n  yarasort scan ~/Downloads      inspect files\n  yarasort sort ~/Downloads      preview changes\n  yarasort sort ~/Downloads --apply\n  yarasort undo --apply          restore the last run",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("--version", action="version", version=f"yarasort {__version__}")
     sub = p.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    s = sub.add_parser("gui", parents=[common],
+                       help="open the graphical desktop interface")
+    s.set_defaults(func=cmd_gui)
+
+    s = sub.add_parser("start", parents=[common],
+                       help="open a beginner-friendly guided menu")
+    s.set_defaults(func=cmd_start)
 
     s = sub.add_parser("scan", parents=[common, rules_opt, rec_opt],
                        help="report what is in a folder, change nothing")

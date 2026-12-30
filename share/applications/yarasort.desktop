@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=YaraSort
+Comment=Organize files by their actual contents
+Exec=yarasort gui
+TryExec=yarasort
+Icon=system-file-manager
+Terminal=false
+Categories=Utility;FileTools;
+StartupNotify=true

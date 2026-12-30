@@ -1,11 +1,29 @@
-# yarasort
+# YaraSort
 
 **Sort files by what they really are, not by what their extension claims.**
 
-![license](https://img.shields.io/badge/license-MIT-blue)
-![platform](https://img.shields.io/badge/platform-Linux-informational)
+[![CI](https://github.com/ashardian/yarasort/actions/workflows/ci.yml/badge.svg)](https://github.com/ashardian/yarasort/actions/workflows/ci.yml)
+[![Version](https://img.shields.io/badge/version-1.3.6-blue)](https://github.com/ashardian/yarasort/releases)
+![License: MIT](https://img.shields.io/badge/license-MIT-blue)
+![Platform: Linux](https://img.shields.io/badge/platform-Linux-informational)
 
-`yarasort` is a command-line file organizer for Linux. It looks inside each file with [YARA](https://virustotal.github.io/yara/) rules (magic bytes and internal structure), so a PDF renamed to `holiday.jpg` still ends up in `Documents/`. It is built to be safe on a messy Downloads folder: it previews by default, never overwrites, leaves your own subfolders untouched, and every move can be undone.
+YaraSort is a Linux file organizer with a command-line interface and an optional Tkinter desktop app. It identifies file types from file contents using YARA rules, previews proposed moves, avoids overwriting existing destinations, and records completed operations for restore.
+
+**Low-resource design:** directory discovery streams through `os.scandir`, GUI tables populate in batches, YARA classifiers are reused while rule files remain unchanged, duplicate detection uses an edge prefilter plus full SHA-256 verification, and the folder picker caps visible directory entries. See [PERFORMANCE_AUDIT.md](PERFORMANCE_AUDIT.md) for the synthetic benchmark and its limitations.
+
+> **Data-safety notice:** YaraSort is not a backup application. The current journal is written after a successful move, not through a fully durable write-ahead transaction. A sudden power loss or process crash in the narrow interval between moving a file and recording its journal entry can leave a move unrecorded. Keep independent backups before bulk operations.
+
+## Desktop screenshots
+
+| Dashboard · Light | Dashboard · Dark |
+| --- | --- |
+| ![YaraSort light dashboard](docs/screenshots/dashboard-light.png) | ![YaraSort dark dashboard](docs/screenshots/dashboard-dark.png) |
+| Organize · Dark (synthetic sample preview) | Settings · Light |
+| ![YaraSort organize page](docs/screenshots/organize-dark.png) | ![YaraSort settings page](docs/screenshots/settings-light.png) |
+
+The Organize screenshots contain synthetic sample rows for illustration; they do not show or move personal files. The bundled YARA rules recognize common document, image, media, archive, package, and executable formats from their contents. File extensions do not determine a file's category. Moves recorded in the journal can be reviewed and restored, subject to the safety limitations below.
+
+**Compact layout:** [View the Organize screen at 860 × 620](docs/screenshots/organize-compact-dark.png).
 
 ```
 $ yarasort scan ~/Downloads
@@ -35,18 +53,25 @@ Only the loose files in the folder are sorted. Your own subfolders (a project fo
 ## Features
 
 - **Content-based detection.** Over 40 formats in 10 categories, recognised from the bytes inside the file. Extensions are ignored.
+- **Desktop interface.** `yarasort gui` adds scan, preview, apply, duplicate review, and restore tools. It includes rounded cards and controls, light/dark themes, persistent text-size preferences, responsive layouts, keyboard navigation, and background/batched UI work for larger folders.
+- **Guided mode.** `yarasort start` walks new users through a scan or sort, with a clear confirmation before changes.
+- **Memory-conscious scanning and sorting.** Scan reports and sort previews process discovered paths as they are yielded instead of keeping a second full folder listing in memory (unless `--list` is requested).
+- **Efficient directory traversal.** Uses `os.scandir` metadata to reduce repeated filesystem checks, without following directory symlinks.
+- **Resource-aware duplicate checks.** Filters same-size candidates with small edge fingerprints before doing complete SHA-256 verification. A matching fingerprint alone is never treated as proof of duplication.
+- **Preview revalidation.** A file changed after a sorting preview is skipped instead of being moved using stale classification data.
+- **No-overwrite moves with filesystem compatibility.** On Linux, moves and restores first use `renameat2(RENAME_NOREPLACE)`. If the kernel or filesystem rejects that operation, YaraSort falls back to an atomic hard-link creation followed by unlinking the source. The fallback is limited to regular files on the same filesystem; it never replaces an existing destination and leaves both names in place if source removal fails. Cross-filesystem moves are refused.
 - **Safe by default.** `sort`, `watch` and `undo` only preview until you add `--apply`.
 - **Leaves your folders alone.** Existing subfolders are never entered, so a project folder keeps its files and its location. Sorting inside subfolders is opt-in with `--recursive`.
 - **Collision-proof.** Two files with the same name never overwrite each other (see [Name collisions](#name-collisions)).
 - **Undo.** Every move is journaled; `yarasort undo` restores the original layout.
 - **Watch mode.** Keeps a folder sorted continuously, and waits until a file has stopped changing so it never grabs a half-finished download.
 - **Configurable.** TOML config, date-based folder layouts, exclude patterns, and your own YARA rules.
-- **Duplicate finder.** `yarasort dupes` lists byte-identical files (report only, it never deletes).
+- **Duplicate finder.** `yarasort dupes` searches subfolders by default and lists byte-identical files (report only, it never deletes). The desktop app has a separate checkbox for this search depth.
 - **Installable system-wide** with a single script, plus an optional systemd user service.
 
 ## Install
 
-Requirements: Linux, Python 3.9+, the `venv` module (`sudo apt install python3-venv` on Debian/Ubuntu/Mint), and internet access during install so pip can fetch `yara-python`.
+Requirements: Linux, Python 3.9+, Tkinter (optional, for the desktop interface; install with `sudo apt install python3-tk`), the `venv` module (`sudo apt install python3-venv` on Debian/Ubuntu/Mint), and internet access during install so pip can fetch `yara-python`.
 
 ```bash
 git clone https://github.com/ashardian/yarasort.git
@@ -57,7 +82,7 @@ sudo ./install.sh        # system-wide: /usr/local/bin/yarasort, config in /etc/
 ./install.sh --user      # just for you: ~/.local/bin/yarasort (make sure ~/.local/bin is on PATH)
 ```
 
-The installer creates an isolated virtual environment (no system Python packages are touched), links the `yarasort` command, writes a default config if none exists, installs a systemd user unit (not enabled), and finishes by running `yarasort doctor`.
+The installer creates an isolated virtual environment (no system Python packages are touched), links the `yarasort` and `yarasort-gui` commands, writes a default config if none exists, installs a systemd user unit (not enabled), and finishes by running `yarasort doctor`.
 
 If pip cannot install `yara-python` (offline, or no build tools), the installer falls back to the distribution package. Run `sudo apt install python3-yara`, then re-run the installer.
 
@@ -67,7 +92,56 @@ Check the installation at any time with:
 yarasort doctor
 ```
 
+## Desktop application
+
+YaraSort includes an optional graphical interface for users who prefer buttons and visual previews. It uses Python's built-in Tkinter library, so it does not add another pip dependency.
+
+On Debian/Ubuntu/Mint, install Tk support if it is missing:
+
+```bash
+sudo apt install python3-tk
+```
+
+Launch it from your applications menu, or run:
+
+```bash
+yarasort gui
+# alternatively:
+yarasort-gui
+```
+
+The desktop app includes:
+
+- A larger in-app folder browser with quick locations, an editable path bar, a folder list, and visible Select / Cancel actions. It replaces the small platform-native folder dialog.
+- Rounded, keyboard-focusable buttons with clear primary and secondary actions. Buttons have visible focus styling and respect disabled states.
+- Rounded appearance and text-size selectors in the header and Settings page. Light and dark themes are available, with text scaling from 100% to 175%.
+- Consistent spacing, card surfaces, readable entry fields, larger table rows, and improved path-column widths.
+- Folder selection with a clear scan / preview / apply workflow.
+- Background scanning so the window stays responsive, plus a stop option for scans and previews.
+- A preview table showing current and proposed file locations. Large result sets are capped in the visible table to keep the interface responsive; the full move plan remains available for Apply.
+- Duplicate-file review using a size and edge-fingerprint prefilter followed by full SHA-256 verification. The GUI never deletes duplicates.
+- Move history and a restore preview before undoing a run.
+- Light and dark appearances and adjustable text size up to 175%. Appearance preferences are saved locally in `gui.json` with owner-only file permissions; no selected folders or file names are stored there.
+- Keyboard shortcuts and larger click targets. Navigation remains available while background scans and previews run.
+- The same configuration, YARA rules, safety checks, and move journal used by the CLI.
+- A resizable, theme-aware sorting/restore results window with scrollable error details and a copy-report action.
+- Wider preview and history columns to make paths easier to inspect without relying on horizontal scrolling.
+
+Note: YaraSort currently refuses moves across filesystem boundaries (for example, from a separately mounted subfolder to the selected folder's main filesystem). Sort that mounted filesystem separately. A future release can add verified cross-filesystem copy transactions.
+
+Keyboard shortcuts: `Ctrl+O` browse for a folder, `Ctrl+S` or `F5` scan, and `Alt+1` through `Alt+4` switch sections.
+
 ## Quick start
+
+New to the command line? Start with the guided menu. It asks which task to run,
+uses `~/Downloads` as the suggested folder, previews proposed moves, and requires
+you to type `YES` before it changes anything.
+
+```bash
+yarasort start
+```
+
+You can also use the direct commands:
 
 ```bash
 yarasort scan ~/Downloads             # what is in there? changes nothing
@@ -88,6 +162,8 @@ journalctl --user -u yarasort-watch -f      # see what it is doing
 
 | Command | What it does |
 | --- | --- |
+| `yarasort gui` | Open the graphical desktop interface. Requires Tkinter and a graphical desktop session. |
+| `yarasort start` | Open a beginner-friendly menu for scanning or sorting a folder. |
 | `yarasort scan PATH` | Count and size per category. `--list` shows the files, `--json` is machine-readable. |
 | `yarasort sort PATH` | Plan the moves (preview). `--apply` performs them. `--layout`, `--min-age` and `--recursive` adjust a single run. |
 | `yarasort watch [PATH...]` | Poll folders and sort files once they settle. Without paths it uses `[watch] paths` from the config. Needs `--apply` to move anything. |
@@ -111,7 +187,7 @@ Two different files can want the same name: a file that already exists in the de
 
 ## Undo and history
 
-Each `--apply` run (and each watch session) writes a journal to `~/.local/state/yarasort/journal/`.
+Each `--apply` run (and each watch session) writes a journal to `~/.local/state/yarasort/journal/`. The journal directory is restricted to the current user (`0700`), and new journal files are restricted to the current user (`0600`) because they contain local paths and filenames.
 
 ```bash
 yarasort history                        # 20261112-035829   13 move(s)
@@ -133,6 +209,16 @@ yarasort watch ~/Downloads --apply
 - Without `--apply` it only logs what it would do.
 
 The installer provides `yarasort-watch.service` as a systemd **user** unit, so the daemon runs as you with your permissions. It is installed but not enabled; the quick start above shows how to enable it.
+
+## Developer checks
+
+Run the engine regression tests from the project root:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+The engine tests use a test-only YARA stub when `yara-python` is unavailable. They verify file traversal, duplicate verification, cancellation, preview revalidation, and journal counting; they do not replace testing with real YARA rules on the target Linux system.
 
 ## Configuration
 
@@ -224,8 +310,10 @@ When a file matches several categories (a `.docx` is also a ZIP), the first one 
 - Files larger than `max_scan_mb` (default 64) are classified from their first and last bytes only. That is enough for every bundled rule, but custom rules that look in the middle of huge files will not see that data.
 - The Python and `#!` script rules are heuristics, and plain text, JSON and CSV have no reliable signature, so they land in `Other`.
 - Watch mode polls instead of using inotify. That is simple and dependency-free, but very large watched trees (especially with `recursive = true`) cost more CPU.
-- Moving within one filesystem is a rename; across filesystems it is a copy followed by a delete.
-- Linux only. Developed and tested on Python 3.12.
+- Moves are limited to the same filesystem. If a safe no-overwrite move cannot be completed on that filesystem, YaraSort stops and leaves the source in place; cross-filesystem moves are refused.
+- Linux only. Requires Python 3.9 or newer and a compatible `yara-python` build. Tkinter is required only for the desktop interface.
+- The journal is not yet a write-ahead log. A crash or power loss between a successful filesystem move and its journal append can leave that move absent from restore history. Do not rely on YaraSort as the only protection for important data; maintain independent backups.
+- The GUI displays up to 1,500 rows per results table to keep older desktops responsive; complete operation plans are retained for applying reviewed moves.
 
 ## Uninstall
 
@@ -239,10 +327,22 @@ Your journal (`~/.local/state/yarasort`) is kept so old runs can still be inspec
 ## Development
 
 ```bash
-python3 -m venv .venv && . .venv/bin/activate
-pip install -e .
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e .
 yarasort doctor
+python -m unittest discover -s tests -v
 ```
+
+To run the GUI regression suite on a headless Linux machine, install Tkinter and Xvfb, then run:
+
+```bash
+sudo apt install python3-tk xvfb
+xvfb-run -a python -m unittest discover -s tests -v
+```
+
+The test suite includes real YARA integration checks when `yara-python` is installed. The GUI and engine unit tests use a small test-only YARA stub when that native dependency is unavailable; the stub does not validate YARA rule behavior.
 
 ```
 src/yarasort/

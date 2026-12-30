@@ -1,0 +1,18 @@
+include README.md
+include LICENSE
+include CHANGELOG.md
+include GUI_AUDIT.md
+include GITHUB_SETUP.md
+include TEST_RESULTS.md
+include CONTRIBUTING.md
+include SECURITY.md
+include install.sh
+include uninstall.sh
+include RELEASE_NOTES_1.3.5.md
+include RELEASE_NOTES_1.3.6.md
+include PERFORMANCE_AUDIT.md
+recursive-include src/yarasort/data *.yar
+recursive-include share *.desktop
+recursive-include systemd *.service
+recursive-include tests *.py
+recursive-include docs *.png

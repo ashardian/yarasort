@@ -23,19 +23,21 @@ if [ "$MODE" = system ]; then
     PREFIX="${PREFIX:-/usr/local}"
     CONFIG_DIR="/etc/yarasort"
     UNIT="/etc/systemd/user/yarasort-watch.service"
+    APP_DIR="$PREFIX/share/applications"
 else
     PREFIX="${PREFIX:-$HOME/.local}"
     CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/yarasort"
     UNIT="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/yarasort-watch.service"
+    APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 fi
 
 if [ "$MODE" = user ] && command -v systemctl >/dev/null 2>&1; then
     systemctl --user disable --now yarasort-watch 2>/dev/null || true
 fi
 
-rm -f "$PREFIX/bin/yarasort" "$UNIT"
+rm -f "$PREFIX/bin/yarasort" "$PREFIX/bin/yarasort-gui" "$UNIT" "$APP_DIR/yarasort.desktop"
 rm -rf "$PREFIX/lib/yarasort"
-echo "Removed program files from $PREFIX."
+echo "Removed program files and desktop launcher from $PREFIX."
 
 if [ "$PURGE" -eq 1 ]; then
     rm -rf "$CONFIG_DIR"
